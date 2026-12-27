@@ -60,7 +60,7 @@ function tome_prepare_output_directory($path) {
 }
 
 /**
- * Generates a static copy of the front page and published nodes.
+ * Generates a static copy of the front page, published nodes, and taxonomy terms.
  *
  * Pages are requested over HTTP so Backdrop renders them as an anonymous
  * visitor would see them, including the active theme and access checks.
@@ -107,13 +107,39 @@ function tome_generate_site($output_directory) {
     ->propertyOrderBy('nid', 'ASC');
   $result = $query->execute();
   if (!empty($result['node'])) {
-    $nodes = node_load_multiple(array_keys($result['node']));
+    $node_ids = array_keys($result['node']);
+    $nodes = node_load_multiple($node_ids);
     foreach ($nodes as $node) {
       $node_url = url('node/' . $node->nid, array('absolute' => TRUE));
       $pages[$node_url] = array(
         'path' => parse_url($node_url, PHP_URL_PATH),
         'label' => $node->title,
       );
+    }
+
+    // Discover taxonomy terms indexed for the published nodes. The term pages
+    // themselves are requested over HTTP below, so anonymous access rules and
+    // the active theme determine the final output.
+    if (module_exists('taxonomy')) {
+      $term_ids = db_select('taxonomy_index', 'ti')
+        ->fields('ti', array('tid'))
+        ->condition('nid', $node_ids, 'IN')
+        ->distinct()
+        ->orderBy('tid')
+        ->execute()
+        ->fetchCol();
+
+      foreach ($term_ids as $term_id) {
+        $term = taxonomy_term_load($term_id);
+        if (!$term) {
+          continue;
+        }
+        $term_url = url('taxonomy/term/' . $term_id, array('absolute' => TRUE));
+        $pages[$term_url] = array(
+          'path' => parse_url($term_url, PHP_URL_PATH),
+          'label' => t('Taxonomy term: @name', array('@name' => $term->name)),
+        );
+      }
     }
   }
 
