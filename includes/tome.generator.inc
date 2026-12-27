@@ -67,8 +67,8 @@ function tome_prepare_output_directory($path) {
  *   The relative or absolute output directory.
  *
  * @return array
- *   A result array containing success, directory, written, failures and
- *   message keys.
+ *   A result array containing success, directory, generated, skipped,
+ *   failures and message keys.
  */
 function tome_generate_site($output_directory) {
   module_load_include('inc', 'tome', 'includes/tome.generator');
@@ -79,6 +79,8 @@ function tome_generate_site($output_directory) {
       'success' => FALSE,
       'directory' => '',
       'written' => 0,
+      'generated' => array(),
+      'skipped' => array(),
       'failures' => array(),
       'message' => t('The output directory is invalid or is not writable.'),
     );
@@ -110,16 +112,45 @@ function tome_generate_site($output_directory) {
   }
 
   $written = 0;
+  $generated = array();
+  $skipped = array();
   $failures = array();
   $base_path = base_path();
 
   foreach ($pages as $url => $page) {
     $response = backdrop_http_request($url, array('timeout' => 30, 'max_redirects' => 3));
     if (empty($response->code) || $response->code != 200 || !isset($response->data)) {
-      $failures[] = array(
-        'path' => $page['path'],
-        'reason' => !empty($response->error) ? $response->error : (isset($response->status_message) ? $response->status_message : 'HTTP request failed'),
-      );
+      $status_code = !empty($response->code) ? (int) $response->code : 0;
+      $status_message = !empty($response->status_message) ? $response->status_message : '';
+
+      // Backdrop may return 404 for paths hidden from anonymous visitors.
+      // A 404 alone cannot distinguish a hidden path from a missing page.
+      if (in_array($status_code, array(401, 403, 404))) {
+        $reason = 'HTTP ' . $status_code;
+        if ($status_message !== '') {
+          $reason .= ': ' . $status_message;
+        }
+        if ($status_code == 404) {
+          $reason .= ' (not found or hidden from anonymous visitors)';
+        }
+        $skipped[] = array(
+          'path' => $page['path'],
+          'reason' => $reason,
+        );
+      }
+      else {
+        $reason = !empty($response->error) ? $response->error : $status_message;
+        if ($reason === '') {
+          $reason = $status_code ? 'Unexpected HTTP status ' . $status_code : 'HTTP request failed';
+        }
+        elseif ($status_code) {
+          $reason = 'HTTP ' . $status_code . ': ' . $reason;
+        }
+        $failures[] = array(
+          'path' => $page['path'],
+          'reason' => $reason,
+        );
+      }
       continue;
     }
 
@@ -141,12 +172,18 @@ function tome_generate_site($output_directory) {
       continue;
     }
     $written++;
+    $generated[] = array(
+      'path' => $page['path'],
+      'label' => $page['label'],
+    );
   }
 
   return array(
     'success' => TRUE,
     'directory' => $directory,
     'written' => $written,
+    'generated' => $generated,
+    'skipped' => $skipped,
     'failures' => $failures,
     'message' => '',
   );
