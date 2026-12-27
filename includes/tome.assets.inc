@@ -7,8 +7,8 @@
 /**
  * Discovers asset references in an HTML page.
  *
- * This initial collector identifies resources referenced by HTML elements.
- * CSS url() references are handled separately in a later pass.
+ * This collector identifies resources referenced by HTML elements and inline
+ * styles. CSS dependencies are expanded in a separate pass.
  *
  * @param string $html
  *   The rendered HTML response.
@@ -60,6 +60,21 @@ function tome_discover_html_assets($html, $page_url) {
   }
   $nodes = $xpath->query('//*[@src or @href or @srcset or @poster or @data]');
   $assets = array();
+
+  // Backdrop may emit stylesheets as @import rules in inline style elements.
+  $style_nodes = $xpath->query('//style');
+  foreach ($style_nodes as $style_node) {
+    foreach (tome_parse_css_references($style_node->textContent, 'stylesheet') as $reference) {
+      $asset_url = tome_resolve_asset_url($reference, $resolution_url);
+      if ($asset_url !== FALSE) {
+        $assets[$asset_url] = array(
+          'url' => $asset_url,
+          'type' => 'stylesheet',
+          'local' => tome_asset_is_local($asset_url, $page_url),
+        );
+      }
+    }
+  }
 
   foreach ($nodes as $node) {
     $tag = strtolower($node->nodeName);
@@ -141,6 +156,169 @@ function tome_discover_html_assets($html, $page_url) {
 
   $result['assets'] = array_values($assets);
   return $result;
+}
+
+/**
+ * Discovers dependencies referenced by CSS stylesheets.
+ *
+ * Local stylesheets are retrieved and inspected recursively. External
+ * stylesheets are recorded but not fetched, avoiding requests to arbitrary
+ * third-party hosts during generation.
+ *
+ * @param array $assets
+ *   Assets discovered in HTML, keyed by absolute URL.
+ * @param string $page_url
+ *   The absolute URL of the page being generated.
+ *
+ * @return array
+ *   An array containing the expanded assets and any discovery errors.
+ */
+function tome_discover_css_assets($assets, $page_url) {
+  $queue = array();
+  $processed = array();
+  $errors = array();
+
+  foreach ($assets as $asset) {
+    if ($asset['type'] === 'stylesheet') {
+      $queue[] = $asset['url'];
+    }
+  }
+
+  // Keep a hard limit in case a site has an unusually large CSS dependency
+  // graph. The URL-keyed asset collection also prevents circular imports.
+  $request_limit = 500;
+  while (!empty($queue) && count($processed) < $request_limit) {
+    $stylesheet_url = array_shift($queue);
+    if (isset($processed[$stylesheet_url])) {
+      continue;
+    }
+    $processed[$stylesheet_url] = TRUE;
+
+    if (!tome_asset_is_local($stylesheet_url, $page_url)) {
+      continue;
+    }
+
+    $response = backdrop_http_request($stylesheet_url, array(
+      'timeout' => 20,
+      'max_redirects' => 3,
+    ));
+    if (empty($response->code) || $response->code != 200 || !isset($response->data)) {
+      $reason = !empty($response->error) ? $response->error :
+        (!empty($response->status_message) ? $response->status_message : 'CSS request failed');
+      $errors[] = array('url' => $stylesheet_url, 'reason' => $reason);
+      continue;
+    }
+
+    foreach (tome_parse_css_references($response->data, 'stylesheet') as $reference) {
+      $asset_url = tome_resolve_asset_url($reference, $stylesheet_url);
+      if ($asset_url === FALSE) {
+        continue;
+      }
+      if (!isset($assets[$asset_url])) {
+        $assets[$asset_url] = array(
+          'url' => $asset_url,
+          'type' => 'stylesheet',
+          'local' => tome_asset_is_local($asset_url, $page_url),
+        );
+      }
+      if (!isset($processed[$asset_url])) {
+        $queue[] = $asset_url;
+      }
+    }
+
+    foreach (tome_parse_css_references($response->data, 'url') as $reference) {
+      $asset_url = tome_resolve_asset_url($reference, $stylesheet_url);
+      if ($asset_url === FALSE || isset($assets[$asset_url])) {
+        continue;
+      }
+      $assets[$asset_url] = array(
+        'url' => $asset_url,
+        'type' => tome_css_asset_type($asset_url),
+        'local' => tome_asset_is_local($asset_url, $page_url),
+      );
+    }
+  }
+
+  if (!empty($queue)) {
+    $errors[] = array(
+      'url' => '',
+      'reason' => t('CSS discovery stopped after the limit of @limit stylesheets.', array('@limit' => $request_limit)),
+    );
+  }
+
+  return array('assets' => $assets, 'errors' => $errors);
+}
+
+/**
+ * Extracts URL references from CSS.
+ *
+ * @param string $css
+ *   CSS source text.
+ * @param string $kind
+ *   Either 'stylesheet' for @import references or 'url' for url() references.
+ *
+ * @return array
+ *   URL references, excluding data URLs and fragment-only references.
+ */
+function tome_parse_css_references($css, $kind) {
+  $references = array();
+  // Ignore references inside comments.
+  $css = preg_replace('!/\*.*?\*/!s', '', $css);
+
+  if ($kind === 'stylesheet') {
+    $pattern = '/@import\s+(?:url\(\s*(?:"([^"]*)"|\'([^\']*)\'|([^)]*?))\s*\)|"([^"]*)"|\'([^\']*)\')/i';
+    if (preg_match_all($pattern, $css, $matches, PREG_SET_ORDER)) {
+      foreach ($matches as $match) {
+        for ($i = 1; $i <= 5; $i++) {
+          if (isset($match[$i]) && $match[$i] !== '') {
+            $reference = trim($match[$i], " \t\n\r\0\x0B\"'");
+            if ($reference !== '' && stripos($reference, 'data:') !== 0 && $reference[0] !== '#') {
+              $references[] = $reference;
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+  else {
+    if (preg_match_all('/url\(\s*(?:"([^"]*)"|\'([^\']*)\'|([^)]*?))\s*\)/i', $css, $matches, PREG_SET_ORDER)) {
+      foreach ($matches as $match) {
+        for ($i = 1; $i <= 3; $i++) {
+          if (isset($match[$i]) && $match[$i] !== '') {
+            $reference = trim($match[$i], " \t\n\r\0\x0B\"'");
+            if ($reference !== '' && stripos($reference, 'data:') !== 0 && $reference[0] !== '#') {
+              $references[] = $reference;
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  return array_values(array_unique($references));
+}
+
+/**
+ * Determines the likely asset type of a CSS url() reference.
+ *
+ * @param string $url
+ *   An absolute asset URL.
+ *
+ * @return string
+ *   The asset type for the generation report.
+ */
+function tome_css_asset_type($url) {
+  $path = parse_url($url, PHP_URL_PATH);
+  $extension = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+  if (in_array($extension, array('woff', 'woff2', 'ttf', 'otf', 'eot'))) {
+    return 'font';
+  }
+  if (in_array($extension, array('png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'avif', 'ico'))) {
+    return 'image';
+  }
+  return 'resource';
 }
 
 /**

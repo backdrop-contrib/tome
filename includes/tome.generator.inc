@@ -4,6 +4,8 @@
  * Static site generation functions for Tome.
  */
 
+module_load_include('inc', 'tome', 'includes/tome.assets');
+
 /**
  * Resolves and prepares the output directory.
  *
@@ -167,6 +169,17 @@ function tome_generate_site($output_directory) {
     }
     if ($asset_result['error'] !== '') {
       $asset_errors[] = array('path' => $page['path'], 'reason' => $asset_result['error']);
+    }
+
+    $css_result = tome_discover_css_assets($asset_result['assets'], $url);
+    foreach ($css_result['assets'] as $asset) {
+      $assets[$asset['url']] = $asset;
+    }
+    foreach ($css_result['errors'] as $error) {
+      $asset_errors[] = array(
+        'path' => $page['path'],
+        'reason' => ($error['url'] !== '' ? $error['url'] . ': ' : '') . $error['reason'],
+      );
     }
 
     $relative_path = tome_path_from_url_path($page['path'], $base_path);
