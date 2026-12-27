@@ -34,7 +34,7 @@ function tome_admin_form($form, &$form_state) {
 
   $form['help'] = array(
     '#type' => 'markup',
-    '#markup' => '<p>' . t('The current version exports the front page and published nodes that can be fetched anonymously. It saves rendered HTML using the active Backdrop theme and reports asset references found in HTML. Assets are not yet copied, and URLs are not yet rewritten.') . '</p>',
+    '#markup' => '<p>' . t('The current version exports the front page and published nodes that can be fetched anonymously. It saves rendered HTML using the active Backdrop theme, copies local assets, and rewrites HTML and CSS references to the copied files. Internal page links and external assets are not rewritten yet.') . '</p>',
   );
 
   if (!empty($form_state['storage']['tome_result'])) {
@@ -80,6 +80,7 @@ function tome_admin_form_generation_report(array $result) {
   $failures = !empty($result['failures']) ? $result['failures'] : array();
   $assets = !empty($result['assets']) ? $result['assets'] : array();
   $asset_errors = !empty($result['asset_errors']) ? $result['asset_errors'] : array();
+  $copied_assets = !empty($result['copied_assets']) ? $result['copied_assets'] : 0;
   $local_assets = 0;
   foreach ($assets as $asset) {
     if (!empty($asset['local'])) {
@@ -137,10 +138,11 @@ function tome_admin_form_generation_report(array $result) {
   $report['asset_summary'] = array(
     '#type' => 'markup',
     '#markup' => '<h3>' . t('Asset discovery') . '</h3><p>' .
-      t('Discovered @total unique assets: @local from this site and @external external.', array(
+      t('Discovered @total unique assets: @local from this site and @external external. Copied @copied local assets.', array(
       '@total' => count($assets),
       '@local' => $local_assets,
       '@external' => count($assets) - $local_assets,
+      '@copied' => $copied_assets,
     )) . '</p>',
   );
 
@@ -149,7 +151,7 @@ function tome_admin_form_generation_report(array $result) {
     $asset_rows[] = array(
       check_plain($asset['type']),
       check_plain(!empty($asset['local']) ? t('Local') : t('External')),
-      check_plain($asset['url']),
+      check_plain(!empty($asset['copied_to']) ? $asset['copied_to'] : $asset['url']),
     );
   }
   foreach ($asset_errors as $error) {
@@ -162,7 +164,7 @@ function tome_admin_form_generation_report(array $result) {
 
   $report['asset_details'] = array(
     '#theme' => 'table',
-    '#header' => array(t('Type'), t('Scope'), t('URL')),
+    '#header' => array(t('Type'), t('Scope'), t('Copied path / URL')),
     '#rows' => $asset_rows,
     '#empty' => t('No assets were discovered.'),
   );
@@ -182,12 +184,13 @@ function tome_admin_form_generate_submit($form, &$form_state) {
     $form_state['storage']['tome_result'] = $result;
     $form_state['rebuild'] = TRUE;
 
-    $message = t('Tome finished generating the site: @generated generated, @skipped skipped, @failed failed. See the report below for details.', array(
+    $message = t('Tome finished generating the site: @generated pages generated, @skipped skipped, @failed failed, and @assets assets copied. See the report below for details.', array(
       '@generated' => count($result['generated']),
       '@skipped' => count($result['skipped']),
       '@failed' => count($result['failures']),
+      '@assets' => !empty($result['copied_assets']) ? $result['copied_assets'] : 0,
     ));
-    backdrop_set_message($message, empty($result['failures']) ? 'status' : 'warning');
+    backdrop_set_message($message, empty($result['failures']) && empty($result['asset_errors']) ? 'status' : 'warning');
 
     foreach ($result['failures'] as $failure) {
       watchdog('tome', 'Could not generate @path: @reason', array(
