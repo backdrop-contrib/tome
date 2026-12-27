@@ -151,8 +151,23 @@ function tome_generate_site($output_directory) {
   $asset_errors = array();
   $page_outputs = array();
   $base_path = base_path();
+  $page_queue = array_keys($pages);
+  $processed_pages = array();
+  $pager_pages_discovered = 0;
+  $page_aliases = array();
+  $pager_page_limit = 500;
+  $pager_limit_reached = FALSE;
 
-  foreach ($pages as $url => $page) {
+  // Process a queue because rendering a page can reveal additional View pager
+  // pages. The URL-keyed page collection prevents duplicate requests. The
+  // discovery limit applies only to pager pages, not ordinary site content.
+  while (!empty($page_queue)) {
+    $url = array_shift($page_queue);
+    if (isset($processed_pages[$url])) {
+      continue;
+    }
+    $processed_pages[$url] = TRUE;
+    $page = $pages[$url];
     $response = backdrop_http_request($url, array('timeout' => 30, 'max_redirects' => 3));
     if (empty($response->code) || $response->code != 200 || !isset($response->data)) {
       $status_code = !empty($response->code) ? (int) $response->code : 0;
@@ -180,6 +195,35 @@ function tome_generate_site($output_directory) {
       continue;
     }
 
+    // Discover additional View pages from links inside Backdrop pager markup.
+    // Requests retain the original query string; output paths are mapped later.
+    foreach (tome_discover_pager_urls($response->data, $url) as $pager_url) {
+      // A pager may use an alias for the first page (for example, /home)
+      // even when the configured front-page URL is /. Remember that alias so
+      // first/previous links can be mapped to the already generated page.
+      if (tome_pager_page_number($url) === 0 && tome_pager_page_number($pager_url) > 0) {
+        $page_alias = tome_pager_base_url($pager_url);
+        if ($page_alias !== FALSE && $page_alias !== $url) {
+          $page_aliases[$page_alias] = $url;
+        }
+      }
+      if (!isset($pages[$pager_url])) {
+        if ($pager_pages_discovered >= $pager_page_limit) {
+          $pager_limit_reached = TRUE;
+          continue;
+        }
+        $pager_label = t('View page @page', array(
+          '@page' => tome_pager_page_number($pager_url) + 1,
+        ));
+        $pages[$pager_url] = array(
+          'path' => tome_page_report_path($pager_url),
+          'label' => $pager_label,
+        );
+        $page_queue[] = $pager_url;
+        $pager_pages_discovered++;
+      }
+    }
+
     $asset_result = tome_discover_html_assets($response->data, $url);
     foreach ($asset_result['assets'] as $asset) {
       $assets[$asset['url']] = $asset;
@@ -199,7 +243,7 @@ function tome_generate_site($output_directory) {
       );
     }
 
-    $relative_path = tome_path_from_url_path($page['path'], $base_path);
+    $relative_path = tome_output_path_from_page_url($url, $base_path);
     if ($relative_path === FALSE) {
       $failures[] = array('path' => $page['path'], 'reason' => 'URL path could not be mapped safely.');
       continue;
@@ -210,6 +254,15 @@ function tome_generate_site($output_directory) {
       'relative_path' => $relative_path,
       'html' => $response->data,
       'label' => $page['label'],
+    );
+  }
+
+  if ($pager_limit_reached) {
+    $failures[] = array(
+      'path' => '',
+      'reason' => t('The pager discovery limit of @limit additional pages was reached; some pager pages may not have been generated.', array(
+        '@limit' => $pager_page_limit,
+      )),
     );
   }
 
@@ -281,12 +334,28 @@ function tome_generate_site($output_directory) {
     $copied_assets++;
   }
 
+  $page_output_map = array();
+  foreach ($page_outputs as $page_output) {
+    $page_output_map[$page_output['url']] = $page_output['relative_path'];
+  }
+  foreach ($page_aliases as $alias_url => $original_url) {
+    if (isset($page_output_map[$original_url])) {
+      $page_output_map[$alias_url] = $page_output_map[$original_url];
+    }
+  }
+
   foreach ($page_outputs as $page_output) {
     $html = tome_rewrite_html_assets(
       $page_output['html'],
       $page_output['url'],
       $page_output['relative_path'],
       $asset_map
+    );
+    $html = tome_rewrite_html_pager_links(
+      $html,
+      $page_output['url'],
+      $page_output['relative_path'],
+      $page_output_map
     );
     $target = $directory . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $page_output['relative_path']);
     $target_directory = dirname($target);
@@ -314,6 +383,230 @@ function tome_generate_site($output_directory) {
     'copied_assets' => $copied_assets,
     'message' => '',
   );
+}
+
+/**
+ * Finds additional page URLs linked by Backdrop pager controls.
+ *
+ * Only numeric page parameters on same-origin links inside pager markup are
+ * considered. This avoids treating unrelated query strings as pagination.
+ *
+ * @param string $html
+ *   The rendered HTML response.
+ * @param string $page_url
+ *   The absolute URL of the rendered page.
+ *
+ * @return array
+ *   Unique absolute URLs for additional pager pages.
+ */
+function tome_discover_pager_urls($html, $page_url) {
+  if (!class_exists('DOMDocument')) {
+    return array();
+  }
+
+  $document = new DOMDocument();
+  $previous = libxml_use_internal_errors(TRUE);
+  $loaded = $document->loadHTML('<?xml encoding="UTF-8">' . $html, LIBXML_NONET);
+  libxml_clear_errors();
+  libxml_use_internal_errors($previous);
+  if (!$loaded) {
+    return array();
+  }
+
+  $xpath = new DOMXPath($document);
+  $resolution_url = $page_url;
+  $base_nodes = $xpath->query('//base[@href]');
+  if ($base_nodes->length) {
+    $resolved_base = tome_resolve_asset_url($base_nodes->item(0)->getAttribute('href'), $page_url);
+    if ($resolved_base !== FALSE) {
+      $resolution_url = $resolved_base;
+    }
+  }
+
+  $urls = array();
+  $links = $xpath->query(
+    '//*[contains(concat(" ", normalize-space(@class), " "), " pager ")]//a[@href]'
+  );
+  foreach ($links as $link) {
+    $resolved = tome_resolve_asset_url($link->getAttribute('href'), $resolution_url);
+    if ($resolved === FALSE || !tome_urls_same_origin($resolved, $page_url)) {
+      continue;
+    }
+
+    $parts = parse_url($resolved);
+    if (empty($parts['query'])) {
+      continue;
+    }
+    parse_str($parts['query'], $query);
+    if (!isset($query['page']) || !is_scalar($query['page']) ||
+        !preg_match('/^[0-9]+$/', (string) $query['page'])) {
+      continue;
+    }
+
+    // Backdrop's first page is page=0. It is the same output as the URL
+    // without a page parameter, so canonicalize it to avoid a duplicate file.
+    if ((int) $query['page'] === 0) {
+      unset($query['page']);
+      $resolved = $parts['scheme'] . '://' . $parts['host'] .
+        (isset($parts['port']) ? ':' . $parts['port'] : '') .
+        (isset($parts['path']) ? $parts['path'] : '/');
+      if (!empty($query)) {
+        $resolved .= '?' . http_build_query($query, '', '&');
+      }
+    }
+    $urls[$resolved] = $resolved;
+  }
+
+  return array_values($urls);
+}
+
+/**
+ * Determines whether two absolute HTTP URLs have the same origin.
+ */
+function tome_urls_same_origin($first, $second) {
+  $a = parse_url($first);
+  $b = parse_url($second);
+  if ($a === FALSE || $b === FALSE || empty($a['host']) || empty($b['host'])) {
+    return FALSE;
+  }
+  $a_port = isset($a['port']) ? $a['port'] : (strtolower($a['scheme']) === 'https' ? 443 : 80);
+  $b_port = isset($b['port']) ? $b['port'] : (strtolower($b['scheme']) === 'https' ? 443 : 80);
+  return strtolower($a['scheme']) === strtolower($b['scheme']) &&
+    strtolower($a['host']) === strtolower($b['host']) && $a_port === $b_port;
+}
+
+/**
+ * Returns the zero-based Backdrop pager index from a URL.
+ */
+function tome_pager_page_number($url) {
+  $parts = parse_url($url);
+  if (empty($parts['query'])) {
+    return 0;
+  }
+  parse_str($parts['query'], $query);
+  if (isset($query['page']) && is_scalar($query['page']) &&
+      ctype_digit((string) $query['page'])) {
+    return (int) $query['page'];
+  }
+  return 0;
+}
+
+/**
+ * Returns a pager URL with its page parameter removed.
+ *
+ * @param string $url
+ *   An absolute pager URL.
+ *
+ * @return string|false
+ *   The absolute URL for the first page, or FALSE if the URL is invalid.
+ */
+function tome_pager_base_url($url) {
+  $parts = parse_url($url);
+  if ($parts === FALSE || empty($parts['scheme']) || empty($parts['host'])) {
+    return FALSE;
+  }
+  $query = array();
+  if (!empty($parts['query'])) {
+    parse_str($parts['query'], $query);
+  }
+  unset($query['page']);
+
+  $base_url = strtolower($parts['scheme']) . '://' . $parts['host'];
+  if (isset($parts['port'])) {
+    $base_url .= ':' . $parts['port'];
+  }
+  $base_url .= isset($parts['path']) ? $parts['path'] : '/';
+  if (!empty($query)) {
+    $base_url .= '?' . http_build_query($query, '', '&');
+  }
+  return $base_url;
+}
+
+/**
+ * Returns a report-friendly path, retaining the original pager query string.
+ */
+function tome_page_report_path($url) {
+  $parts = parse_url($url);
+  $path = isset($parts['path']) ? $parts['path'] : '/';
+  return $path . (!empty($parts['query']) ? '?' . $parts['query'] : '');
+}
+
+/**
+ * Maps a Backdrop page URL to its static output filename.
+ *
+ * A pager index of zero maps to the ordinary page. Later pages are placed
+ * beneath a page/N directory, where N is the human-readable page number.
+ */
+function tome_output_path_from_page_url($url, $base_path) {
+  $parts = parse_url($url);
+  if ($parts === FALSE || !isset($parts['path'])) {
+    return FALSE;
+  }
+  $normal_path = tome_path_from_url_path($parts['path'], $base_path);
+  if ($normal_path === FALSE || empty($parts['query'])) {
+    return $normal_path;
+  }
+
+  parse_str($parts['query'], $query);
+  if (!isset($query['page']) || !is_scalar($query['page']) ||
+      !preg_match('/^[0-9]+$/', (string) $query['page'])) {
+    return $normal_path;
+  }
+  $page_index = (int) $query['page'];
+  if ($page_index === 0) {
+    return $normal_path;
+  }
+
+  // The route portion is the path without its generated index.html suffix.
+  $route = preg_replace('@(?:^|/)index\.html$@', '', $normal_path);
+  $route = trim($route, '/');
+  if ($route !== '' && strpos(basename($route), '.') !== FALSE) {
+    return FALSE;
+  }
+  return ($route !== '' ? $route . '/' : '') . 'page/' . ($page_index + 1) . '/index.html';
+}
+
+/**
+ * Rewrites Backdrop pager links to their generated static output paths.
+ */
+function tome_rewrite_html_pager_links($html, $page_url, $output_path, $page_output_map) {
+  if (!class_exists('DOMDocument')) {
+    return $html;
+  }
+  $document = new DOMDocument();
+  $previous = libxml_use_internal_errors(TRUE);
+  $loaded = $document->loadHTML('<?xml encoding="UTF-8">' . $html, LIBXML_NONET);
+  libxml_clear_errors();
+  libxml_use_internal_errors($previous);
+  if (!$loaded) {
+    return $html;
+  }
+
+  $xpath = new DOMXPath($document);
+  $resolution_url = $page_url;
+  $base_nodes = $xpath->query('//base[@href]');
+  if ($base_nodes->length) {
+    $resolved_base = tome_resolve_asset_url($base_nodes->item(0)->getAttribute('href'), $page_url);
+    if ($resolved_base !== FALSE) {
+      $resolution_url = $resolved_base;
+    }
+  }
+  $links = $xpath->query(
+    '//*[contains(concat(" ", normalize-space(@class), " "), " pager ")]//a[@href]'
+  );
+  foreach ($links as $link) {
+    $resolved = tome_resolve_asset_url($link->getAttribute('href'), $resolution_url);
+    if ($resolved === FALSE || !isset($page_output_map[$resolved])) {
+      continue;
+    }
+    $link->setAttribute(
+      'href',
+      tome_relative_page_url($output_path, $page_output_map[$resolved])
+    );
+  }
+
+  $output = $document->saveHTML();
+  return preg_replace('/^<\?xml[^>]*>\s*/', '', $output);
 }
 
 /**
@@ -376,6 +669,20 @@ function tome_relative_output_url($from_file, $to_file) {
   }
   $to = array_map('rawurlencode', $to);
   return str_repeat('../', count(array_filter($from, 'strlen'))) . implode('/', $to);
+}
+
+/**
+ * Builds a relative page URL without exposing the index.html filename.
+ *
+ * Static pages are stored as directory index files, but links use the
+ * corresponding directory URL, consistent with other generated page links.
+ */
+function tome_relative_page_url($from_file, $to_file) {
+  $url = tome_relative_output_url($from_file, $to_file);
+  if (substr($url, -10) === 'index.html') {
+    $url = substr($url, 0, -10);
+  }
+  return $url;
 }
 
 /**

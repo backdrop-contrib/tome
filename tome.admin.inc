@@ -34,7 +34,7 @@ function tome_admin_form($form, &$form_state) {
 
   $form['help'] = array(
     '#type' => 'markup',
-    '#markup' => '<p>' . t('The current version exports the front page, published nodes, and taxonomy term pages associated with those nodes, provided they can be fetched anonymously. It saves rendered HTML using the active Backdrop theme, copies local assets, and rewrites HTML and CSS references to the copied files. Internal page links and external assets are not rewritten yet.') . '</p>',
+    '#markup' => '<p>' . t('The current version exports the front page, published nodes, taxonomy term pages associated with those nodes, and additional pages discovered through Backdrop pager controls, provided they can be fetched anonymously. It saves rendered HTML using the active Backdrop theme, copies local assets, and rewrites asset references and discovered pager links for static output. Other internal page links and external assets are not rewritten yet.') . '</p>',
   );
 
   if (!empty($form_state['storage']['tome_result'])) {
