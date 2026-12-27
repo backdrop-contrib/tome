@@ -72,6 +72,7 @@ function tome_prepare_output_directory($path) {
  */
 function tome_generate_site($output_directory) {
   module_load_include('inc', 'tome', 'includes/tome.generator');
+  module_load_include('inc', 'tome', 'includes/tome.assets');
 
   $directory = tome_prepare_output_directory($output_directory);
   if ($directory === FALSE) {
@@ -82,6 +83,8 @@ function tome_generate_site($output_directory) {
       'generated' => array(),
       'skipped' => array(),
       'failures' => array(),
+      'assets' => array(),
+      'asset_errors' => array(),
       'message' => t('The output directory is invalid or is not writable.'),
     );
   }
@@ -115,6 +118,8 @@ function tome_generate_site($output_directory) {
   $generated = array();
   $skipped = array();
   $failures = array();
+  $assets = array();
+  $asset_errors = array();
   $base_path = base_path();
 
   foreach ($pages as $url => $page) {
@@ -154,6 +159,16 @@ function tome_generate_site($output_directory) {
       continue;
     }
 
+    // Discover referenced assets before writing the page. This pass records
+    // references only; copying assets and rewriting URLs are separate steps.
+    $asset_result = tome_discover_html_assets($response->data, $url);
+    foreach ($asset_result['assets'] as $asset) {
+      $assets[$asset['url']] = $asset;
+    }
+    if ($asset_result['error'] !== '') {
+      $asset_errors[] = array('path' => $page['path'], 'reason' => $asset_result['error']);
+    }
+
     $relative_path = tome_path_from_url_path($page['path'], $base_path);
     if ($relative_path === FALSE) {
       $failures[] = array('path' => $page['path'], 'reason' => 'URL path could not be mapped safely.');
@@ -185,6 +200,8 @@ function tome_generate_site($output_directory) {
     'generated' => $generated,
     'skipped' => $skipped,
     'failures' => $failures,
+    'assets' => array_values($assets),
+    'asset_errors' => $asset_errors,
     'message' => '',
   );
 }

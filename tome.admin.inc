@@ -34,7 +34,7 @@ function tome_admin_form($form, &$form_state) {
 
   $form['help'] = array(
     '#type' => 'markup',
-    '#markup' => '<p>' . t('The first version exports the front page and published nodes that can be fetched anonymously. It saves rendered HTML using the active Backdrop theme. Assets and internal links are not yet copied or rewritten.') . '</p>',
+    '#markup' => '<p>' . t('The current version exports the front page and published nodes that can be fetched anonymously. It saves rendered HTML using the active Backdrop theme and reports asset references found in HTML. Assets are not yet copied, and URLs are not yet rewritten.') . '</p>',
   );
 
   if (!empty($form_state['storage']['tome_result'])) {
@@ -74,10 +74,18 @@ function tome_admin_form_save_submit($form, &$form_state) {
  * @return array
  *   A render array for the generation report.
  */
-function tome_admin_form_generation_report($result) {
+function tome_admin_form_generation_report(array $result) {
   $generated = !empty($result['generated']) ? $result['generated'] : array();
   $skipped = !empty($result['skipped']) ? $result['skipped'] : array();
   $failures = !empty($result['failures']) ? $result['failures'] : array();
+  $assets = !empty($result['assets']) ? $result['assets'] : array();
+  $asset_errors = !empty($result['asset_errors']) ? $result['asset_errors'] : array();
+  $local_assets = 0;
+  foreach ($assets as $asset) {
+    if (!empty($asset['local'])) {
+      $local_assets++;
+    }
+  }
 
   $report = array(
     '#type' => 'fieldset',
@@ -124,6 +132,39 @@ function tome_admin_form_generation_report($result) {
     '#header' => array(t('Result'), t('Path'), t('Details')),
     '#rows' => $rows,
     '#empty' => t('No pages were processed.'),
+  );
+
+  $report['asset_summary'] = array(
+    '#type' => 'markup',
+    '#markup' => '<h3>' . t('Asset discovery') . '</h3><p>' .
+      t('Discovered @total unique assets: @local from this site and @external external.', array(
+      '@total' => count($assets),
+      '@local' => $local_assets,
+      '@external' => count($assets) - $local_assets,
+    )) . '</p>',
+  );
+
+  $asset_rows = array();
+  foreach ($assets as $asset) {
+    $asset_rows[] = array(
+      check_plain($asset['type']),
+      check_plain(!empty($asset['local']) ? t('Local') : t('External')),
+      check_plain($asset['url']),
+    );
+  }
+  foreach ($asset_errors as $error) {
+    $asset_rows[] = array(
+      check_plain(t('Discovery warning')),
+      check_plain($error['path']),
+      check_plain($error['reason']),
+    );
+  }
+
+  $report['asset_details'] = array(
+    '#theme' => 'table',
+    '#header' => array(t('Type'), t('Scope'), t('URL')),
+    '#rows' => $asset_rows,
+    '#empty' => t('No assets were discovered.'),
   );
 
   return $report;
