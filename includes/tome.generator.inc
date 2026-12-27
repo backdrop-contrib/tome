@@ -357,6 +357,7 @@ function tome_generate_site($output_directory) {
       $page_output['relative_path'],
       $page_output_map
     );
+    $html = tome_remove_login_links($html, $page_output['url']);
     $target = $directory . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $page_output['relative_path']);
     $target_directory = dirname($target);
     if (!is_dir($target_directory) && !@mkdir($target_directory, 0755, TRUE) && !is_dir($target_directory)) {
@@ -607,6 +608,90 @@ function tome_rewrite_html_pager_links($html, $page_url, $output_path, $page_out
 
   $output = $document->saveHTML();
   return preg_replace('/^<\?xml[^>]*>\s*/', '', $output);
+}
+
+/**
+ * Removes login links that have no function in the generated static site.
+ *
+ * The comment-forbidden message is removed with its login link. Other login
+ * links are removed individually, including their containing menu item when
+ * that item contains no other links or submenu.
+ *
+ * @param string $html
+ *   The generated page HTML.
+ * @param string $page_url
+ *   The source page URL, used to resolve relative login links.
+ *
+ * @return string
+ *   The HTML with login links removed.
+ */
+function tome_remove_login_links($html, $page_url) {
+  if (!class_exists('DOMDocument')) {
+    return $html;
+  }
+  $document = new DOMDocument();
+  $previous = libxml_use_internal_errors(TRUE);
+  $loaded = $document->loadHTML('<?xml encoding="UTF-8">' . $html, LIBXML_NONET);
+  libxml_clear_errors();
+  libxml_use_internal_errors($previous);
+  if (!$loaded) {
+    return $html;
+  }
+
+  $xpath = new DOMXPath($document);
+  $base_parts = parse_url($page_url);
+  $links = $xpath->query('//a[@href]');
+  // Collect the links first because removing nodes changes the live query.
+  $login_links = array();
+  foreach ($links as $link) {
+    $resolved = tome_resolve_asset_url($link->getAttribute('href'), $page_url);
+    if ($resolved === FALSE) {
+      continue;
+    }
+    $resolved_parts = parse_url($resolved);
+    if (strtolower($resolved_parts['scheme']) !== strtolower($base_parts['scheme']) ||
+        strtolower($resolved_parts['host']) !== strtolower($base_parts['host']) ||
+        (isset($resolved_parts['port']) ? $resolved_parts['port'] : NULL) !==
+          (isset($base_parts['port']) ? $base_parts['port'] : NULL)) {
+      continue;
+    }
+    $path = parse_url($resolved, PHP_URL_PATH);
+    if ($path !== FALSE && preg_match('@(?:^|/)user/login/?$@', rawurldecode($path))) {
+      $login_links[] = $link;
+    }
+  }
+
+  foreach ($login_links as $link) {
+    if (!$link->parentNode) {
+      continue;
+    }
+    $comment_forbidden = $xpath->query(
+      'ancestor-or-self::*[contains(concat(" ", normalize-space(@class), " "), " comment-forbidden ") or contains(concat(" ", normalize-space(@class), " "), " comment_forbidden ")][1]',
+      $link
+    );
+    if ($comment_forbidden->length) {
+      $remove = $comment_forbidden->item(0);
+    }
+    else {
+      $menu_item = $xpath->query(
+        'ancestor::li[.//a][1]',
+        $link
+      );
+      $remove = $link;
+      if ($menu_item->length) {
+        $item = $menu_item->item(0);
+        if ($xpath->query('.//a', $item)->length === 1 && $xpath->query('.//ul', $item)->length === 0) {
+          $remove = $item;
+        }
+      }
+    }
+    if ($remove->parentNode) {
+      $remove->parentNode->removeChild($remove);
+    }
+  }
+
+  $output = $document->saveHTML();
+  return preg_replace('/^<\\?xml[^>]*>\\s*/', '', $output);
 }
 
 /**
