@@ -1,0 +1,33 @@
+<?php
+/**
+ * @file
+ * Provides static publishing tools for Backdrop.
+ */
+
+/**
+ * Implements hook_permission().
+ */
+function tome_permission() {
+  return array(
+    'administer tome' => array(
+      'title' => t('Administer Tome'),
+      'description' => t('Configure and generate static publications.'),
+    ),
+  );
+}
+
+/**
+ * Implements hook_menu().
+ */
+function tome_menu() {
+  $items['admin/config/content/tome'] = array(
+    'title' => 'Tome',
+    'description' => 'Configure and generate a static copy of this site.',
+    'page callback' => 'backdrop_get_form',
+    'page arguments' => array('tome_admin_form'),
+    'access arguments' => array('administer tome'),
+    'file' => 'tome.admin.inc',
+    'type' => MENU_NORMAL_ITEM,
+  );
+  return $items;
+}

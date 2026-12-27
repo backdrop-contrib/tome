@@ -1,0 +1,6 @@
+name = Tome
+description = Generate a static copy of publicly accessible Backdrop pages.
+backdrop = 1.x
+type = module
+package = Publishing
+
