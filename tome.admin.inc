@@ -19,6 +19,7 @@ function tome_admin_form($form, &$form_state) {
     );
   }
 
+  $form['#attached']['js'][] = backdrop_get_path('module', 'tome') . '/js/tome.admin.js';
   $config = config('tome.settings');
 
   $form['output_directory'] = array(
