@@ -10,6 +10,16 @@ module_load_include('inc', 'tome', 'includes/tome.generator');
  * Builds the Tome administration form.
  */
 function tome_admin_form($form, &$form_state) {
+  $preprocess_css = config_get('system.core', 'preprocess_css');
+  $preprocess_js = config_get('system.core', 'preprocess_js');
+  if ($preprocess_css || $preprocess_js) {
+    $form['aggregation_warning'] = array(
+      '#type' => 'markup',
+      '#markup' => '<div class="messages warning">' . t('CSS and JavaScript aggregation must be disabled before generating a static site. Disable both options at Configuration > Development > Performance.') . '</div>',
+    );
+  }
+
+  $form['#attached']['js'][] = backdrop_get_path('module', 'tome') . '/js/tome.admin.js';
   $config = config('tome.settings');
 
   $form['output_directory'] = array(
