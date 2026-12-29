@@ -76,6 +76,23 @@ function tome_generate_site($output_directory) {
   module_load_include('inc', 'tome', 'includes/tome.generator');
   module_load_include('inc', 'tome', 'includes/tome.assets');
 
+  $preprocess_css = config_get('system.core', 'preprocess_css');
+  $preprocess_js = config_get('system.core', 'preprocess_js');
+  if ($preprocess_css || $preprocess_js) {
+    return array(
+      'success' => FALSE,
+      'directory' => '',
+      'written' => 0,
+      'generated' => array(),
+      'skipped' => array(),
+      'failures' => array(),
+      'assets' => array(),
+      'asset_errors' => array(),
+      'copied_assets' => 0,
+      'message' => t('Disable CSS and JavaScript aggregation in Performance settings before generating the site.'),
+    );
+  }
+
   $directory = tome_prepare_output_directory($output_directory);
   if ($directory === FALSE) {
     return array(

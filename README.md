@@ -8,6 +8,8 @@ It is inspired by the [Drupal project tome](https://www.drupal.org/project/tome)
 
 The module provides an administration form at **Configuration > Content authoring > Tome (admin/config/content/tome)**.
 
+CSS and JavaScript aggregation must be disabled before generating a static site. Tome relies on individual CSS and JavaScript references in rendered pages to discover and copy their files; aggregated files are not currently supported. At **Configuration > Development > Performance (/admin/config/development/performance)**, disable **Aggregate and compress CSS files** and **Aggregate JavaScript files**. Tome checks these settings and prevents generation if either is enabled.
+
 The module requests published pages over HTTP, allowing Backdrop to render each page for an anonymous visitor using the active theme. Successful HTML responses are written to the configured output directory.
 
 The module requests the configured front page, published node pages, and taxonomy term pages associated with those published nodes. The generator discovers asset references in HTML elements and inline CSS, follows local CSS @import dependencies recursively, and records CSS url() resources such as images and fonts. URLs are resolved against the containing page or stylesheet and deduplicated. Local assets are copied beneath an `assets/` directory in the output, preserving their URL path structure. Query strings are represented in destination filenames with a short hash to avoid collisions. HTML asset references and CSS imports/resource URLs are rewritten to relative paths to the copied files. External assets are left at their original URLs and are not fetched.
