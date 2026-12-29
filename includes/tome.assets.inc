@@ -58,7 +58,7 @@ function tome_discover_html_assets($html, $page_url) {
       $resolution_url = $resolved_base;
     }
   }
-  $nodes = $xpath->query('//*[@src or @href or @srcset or @poster or @data]');
+  $nodes = $xpath->query('//*[@src or @href or @srcset or @poster or @data or @style]');
   $assets = array();
 
   // Backdrop may emit stylesheets as @import rules in inline style elements.
@@ -74,9 +74,40 @@ function tome_discover_html_assets($html, $page_url) {
         );
       }
     }
+    foreach (tome_parse_css_references(
+      $style_node->textContent,
+      'url'
+    ) as $reference) {
+      $asset_url = tome_resolve_asset_url($reference, $resolution_url);
+      if ($asset_url !== FALSE && !isset($assets[$asset_url])) {
+        $assets[$asset_url] = array(
+          'url' => $asset_url,
+          'type' => tome_css_asset_type($asset_url),
+          'local' => tome_asset_is_local($asset_url, $page_url),
+        );
+      }
+    }
   }
 
   foreach ($nodes as $node) {
+    // Inline style attributes can contain resources, such as the background
+    // image configured on a Layout hero block.
+    if ($node->hasAttribute('style')) {
+      foreach (tome_parse_css_references(
+        $node->getAttribute('style'),
+        'url'
+      ) as $reference) {
+        $asset_url = tome_resolve_asset_url($reference, $resolution_url);
+        if ($asset_url !== FALSE && !isset($assets[$asset_url])) {
+          $assets[$asset_url] = array(
+            'url' => $asset_url,
+            'type' => tome_css_asset_type($asset_url),
+            'local' => tome_asset_is_local($asset_url, $page_url),
+          );
+        }
+      }
+    }
+
     $tag = strtolower($node->nodeName);
     $attributes = array();
 
