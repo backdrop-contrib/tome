@@ -51,7 +51,7 @@ This is an initial development prototype, not yet a complete static-site publish
 - External assets remain external and may prevent the generated site from being fully self-contained.
 - Asset retrieval, parsing, or writing problems are listed as asset warnings in the generation report.
 - It does not yet discover non-node routes other than indexed taxonomy term pages and pages linked through recognized pager controls. Other arbitrary site paths are not discovered.
-- It makes one HTTP request per discovered page during the form submission; large sites will need a batch-based generator.
+- The administration form uses Backdrop's Batch API to spread page and asset processing across multiple requests. Individual HTTP requests still run to completion within a batch step, so an unusually slow response can delay progress.
 - Pages returning HTTP 401, 403, or 404 are skipped. Other unsuccessful responses and filesystem errors are reported as failures.
 
 Review the generated output before using it as a public website.

@@ -26,7 +26,7 @@
         event.preventDefault();
 
         var $status = $('<div class="messages status" role="status" aria-live="polite"></div>')
-          .text(Backdrop.t('Tome is generating the static site. This may take some time. Please wait.'));
+          .text(Backdrop.t('Starting static site generation…'));
         var $actions = $form.find('.form-actions').first();
         if ($actions.length) {
           $actions.before($status);

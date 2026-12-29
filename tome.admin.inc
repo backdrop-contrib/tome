@@ -47,6 +47,11 @@ function tome_admin_form($form, &$form_state) {
     '#markup' => '<p>' . t('The current version exports the front page, published nodes, taxonomy term pages associated with those nodes, and additional pages discovered through Backdrop pager controls, provided they can be fetched anonymously. It saves rendered HTML using the active Backdrop theme, copies local assets, and rewrites asset references and discovered pager links for static output. Other internal page links and external assets are not rewritten yet.') . '</p>',
   );
 
+  if (!empty($_SESSION['tome_generation_result'])) {
+    $form_state['storage']['tome_result'] = $_SESSION['tome_generation_result'];
+    unset($_SESSION['tome_generation_result']);
+  }
+
   if (!empty($form_state['storage']['tome_result'])) {
     $form['generation_report'] = tome_admin_form_generation_report($form_state['storage']['tome_result']);
   }
@@ -189,27 +194,9 @@ function tome_admin_form_generate_submit($form, &$form_state) {
   $directory = trim($form_state['values']['output_directory']);
   config('tome.settings')->set('output_directory', $directory)->save();
 
-  $result = tome_generate_site($directory);
-  if ($result['success']) {
-    $form_state['storage']['tome_result'] = $result;
-    $form_state['rebuild'] = TRUE;
-
-    $message = t('Tome finished generating the site: @generated pages generated, @skipped skipped, @failed failed, and @assets assets copied. See the report below for details.', array(
-      '@generated' => count($result['generated']),
-      '@skipped' => count($result['skipped']),
-      '@failed' => count($result['failures']),
-      '@assets' => !empty($result['copied_assets']) ? $result['copied_assets'] : 0,
-    ));
-    backdrop_set_message($message, empty($result['failures']) && empty($result['asset_errors']) ? 'status' : 'warning');
-
-    foreach ($result['failures'] as $failure) {
-      watchdog('tome', 'Could not generate @path: @reason', array(
-        '@path' => $failure['path'],
-        '@reason' => $failure['reason'],
-      ), WATCHDOG_WARNING);
-    }
-  }
-  else {
-    backdrop_set_message(t('Tome could not generate the site: @message', array('@message' => $result['message'])), 'error');
-  }
+  // Ask Form API to rebuild the form after the batch finishes so the report
+  // can be displayed with the saved form state.
+  unset($form_state['storage']['tome_result']);
+  $form_state['rebuild'] = TRUE;
+  tome_batch_start($directory);
 }
