@@ -60,363 +60,972 @@ function tome_prepare_output_directory($path) {
 }
 
 /**
- * Generates a static copy of the front page, published nodes, and taxonomy terms.
+ * Generates a static copy of the site using the shared generation pipeline.
  *
- * Pages are requested over HTTP so Backdrop renders them as an anonymous
- * visitor would see them, including the active theme and access checks.
+ * This synchronous wrapper is retained for non-form callers. The
+ * administration form uses tome_batch_start() to run the same operation
+ * through Backdrop's Batch API.
  *
  * @param string $output_directory
  *   The relative or absolute output directory.
  *
  * @return array
- *   A result array containing success, directory, generated, skipped,
- *   failures and message keys.
+ *   A result array containing the generation report.
  */
 function tome_generate_site($output_directory) {
-  module_load_include('inc', 'tome', 'includes/tome.generator');
-  module_load_include('inc', 'tome', 'includes/tome.assets');
+  $context = array(
+    'sandbox' => array(),
+    'results' => array(),
+    'message' => '',
+    'finished' => 0,
+  );
 
+  do {
+    tome_batch_process($output_directory, $context);
+  } while ($context['finished'] < 1);
+
+  $result = !empty($context['results']['tome_result_file']) ?
+    tome_batch_load_state($context['results']['tome_result_file']) :
+    (!empty($context['results']['tome_result']) ?
+      $context['results']['tome_result'] : FALSE);
+  if (!is_array($result)) {
+    $result = tome_batch_empty_result(
+      t('Generation did not produce a result.')
+    );
+  }
+  if (!empty($context['results']['tome_work_dir'])) {
+    tome_batch_remove_directory($context['results']['tome_work_dir']);
+  }
+
+  return $result;
+}
+
+/**
+ * Starts static-site generation as a Backdrop batch.
+ *
+ * @param string $output_directory
+ *   The configured output directory.
+ *
+ * @return bool
+ *   TRUE if the batch was queued, or FALSE if setup failed.
+ */
+function tome_batch_start($output_directory) {
   $preprocess_css = config_get('system.core', 'preprocess_css');
   $preprocess_js = config_get('system.core', 'preprocess_js');
   if ($preprocess_css || $preprocess_js) {
-    return array(
-      'success' => FALSE,
-      'directory' => '',
-      'written' => 0,
-      'generated' => array(),
-      'skipped' => array(),
-      'failures' => array(),
-      'assets' => array(),
-      'asset_errors' => array(),
-      'copied_assets' => 0,
-      'message' => t('Disable CSS and JavaScript aggregation in Performance settings before generating the site.'),
+    backdrop_set_message(
+      t('Disable CSS and JavaScript aggregation in Performance settings.'),
+      'error'
     );
+    return FALSE;
   }
 
-  $directory = tome_prepare_output_directory($output_directory);
-  if ($directory === FALSE) {
-    return array(
-      'success' => FALSE,
-      'directory' => '',
-      'written' => 0,
-      'generated' => array(),
-      'skipped' => array(),
-      'failures' => array(),
-      'assets' => array(),
-      'asset_errors' => array(),
-      'copied_assets' => 0,
-      'message' => t('The output directory is invalid or is not writable.'),
+  if (tome_prepare_output_directory($output_directory) === FALSE) {
+    backdrop_set_message(
+      t('The output directory is invalid or is not writable.'),
+      'error'
     );
+    return FALSE;
   }
 
-  $pages = array();
+  $batch = array(
+    'title' => t('Generating static site'),
+    'init_message' => t('Starting static-site generation.'),
+    'progress_message' => t('Processed @current of @total steps.'),
+    'error_message' => t('An error occurred while generating the static site.'),
+    'operations' => array(
+      array('tome_batch_process', array($output_directory)),
+    ),
+    'finished' => 'tome_batch_finished',
+    'file' => backdrop_get_path('module', 'tome') .
+      '/includes/tome.generator.inc',
+  );
+  batch_set($batch);
+  return TRUE;
+}
 
-  // Include the configured front page, which may be a node, View, or other
-  // Backdrop route.
-  $front_url = url('<front>', array('absolute' => TRUE));
-  $pages[$front_url] = array('path' => parse_url($front_url, PHP_URL_PATH), 'label' => t('Front page'));
-
-  // Discover published nodes. The anonymous HTTP request below is the final
-  // authority on whether each page is publicly accessible.
-  $query = new EntityFieldQuery();
-  $query->entityCondition('entity_type', 'node')
-    ->propertyCondition('status', 1)
-    ->propertyOrderBy('nid', 'ASC');
-  $result = $query->execute();
-  if (!empty($result['node'])) {
-    $node_ids = array_keys($result['node']);
-    $nodes = node_load_multiple($node_ids);
-    foreach ($nodes as $node) {
-      $node_url = url('node/' . $node->nid, array('absolute' => TRUE));
-      $pages[$node_url] = array(
-        'path' => parse_url($node_url, PHP_URL_PATH),
-        'label' => $node->title,
-      );
-    }
-
-    // Discover taxonomy terms indexed for the published nodes. The term pages
-    // themselves are requested over HTTP below, so anonymous access rules and
-    // the active theme determine the final output.
-    if (module_exists('taxonomy')) {
-      $term_ids = db_select('taxonomy_index', 'ti')
-        ->fields('ti', array('tid'))
-        ->condition('nid', $node_ids, 'IN')
-        ->distinct()
-        ->orderBy('tid')
-        ->execute()
-        ->fetchCol();
-
-      foreach ($term_ids as $term_id) {
-        $term = taxonomy_term_load($term_id);
-        if (!$term) {
-          continue;
-        }
-        $term_url = url('taxonomy/term/' . $term_id, array('absolute' => TRUE));
-        $pages[$term_url] = array(
-          'path' => parse_url($term_url, PHP_URL_PATH),
-          'label' => t('Taxonomy term: @name', array('@name' => $term->name)),
-        );
-      }
-    }
-  }
-
-  $written = 0;
-  $generated = array();
-  $skipped = array();
-  $failures = array();
-  $assets = array();
-  $asset_errors = array();
-  $page_outputs = array();
-  $base_path = base_path();
-  $page_queue = array_keys($pages);
-  $processed_pages = array();
-  $pager_pages_discovered = 0;
-  $page_aliases = array();
-  $pager_page_limit = 500;
-  $pager_limit_reached = FALSE;
-
-  // Process a queue because rendering a page can reveal additional View pager
-  // pages. The URL-keyed page collection prevents duplicate requests. The
-  // discovery limit applies only to pager pages, not ordinary site content.
-  while (!empty($page_queue)) {
-    $url = array_shift($page_queue);
-    if (isset($processed_pages[$url])) {
-      continue;
-    }
-    $processed_pages[$url] = TRUE;
-    $page = $pages[$url];
-    $response = backdrop_http_request($url, array('timeout' => 30, 'max_redirects' => 3));
-    if (empty($response->code) || $response->code != 200 || !isset($response->data)) {
-      $status_code = !empty($response->code) ? (int) $response->code : 0;
-      $status_message = !empty($response->status_message) ? $response->status_message : '';
-      if (in_array($status_code, array(401, 403, 404))) {
-        $reason = 'HTTP ' . $status_code;
-        if ($status_message !== '') {
-          $reason .= ': ' . $status_message;
-        }
-        if ($status_code == 404) {
-          $reason .= ' (not found or hidden from anonymous visitors)';
-        }
-        $skipped[] = array('path' => $page['path'], 'reason' => $reason);
-      }
-      else {
-        $reason = !empty($response->error) ? $response->error : $status_message;
-        if ($reason === '') {
-          $reason = $status_code ? 'Unexpected HTTP status ' . $status_code : 'HTTP request failed';
-        }
-        elseif ($status_code) {
-          $reason = 'HTTP ' . $status_code . ': ' . $reason;
-        }
-        $failures[] = array('path' => $page['path'], 'reason' => $reason);
-      }
-      continue;
-    }
-
-    // Discover additional View pages from links inside Backdrop pager markup.
-    // Requests retain the original query string; output paths are mapped later.
-    foreach (tome_discover_pager_urls($response->data, $url) as $pager_url) {
-      // A pager may use an alias for the first page (for example, /home)
-      // even when the configured front-page URL is /. Remember that alias so
-      // first/previous links can be mapped to the already generated page.
-      if (tome_pager_page_number($url) === 0 && tome_pager_page_number($pager_url) > 0) {
-        $page_alias = tome_pager_base_url($pager_url);
-        if ($page_alias !== FALSE && $page_alias !== $url) {
-          $page_aliases[$page_alias] = $url;
-        }
-      }
-      if (!isset($pages[$pager_url])) {
-        if ($pager_pages_discovered >= $pager_page_limit) {
-          $pager_limit_reached = TRUE;
-          continue;
-        }
-        $pager_label = t('View page @page', array(
-          '@page' => tome_pager_page_number($pager_url) + 1,
-        ));
-        $pages[$pager_url] = array(
-          'path' => tome_page_report_path($pager_url),
-          'label' => $pager_label,
-        );
-        $page_queue[] = $pager_url;
-        $pager_pages_discovered++;
-      }
-    }
-
-    $asset_result = tome_discover_html_assets($response->data, $url);
-    foreach ($asset_result['assets'] as $asset) {
-      $assets[$asset['url']] = $asset;
-    }
-    if ($asset_result['error'] !== '') {
-      $asset_errors[] = array('path' => $page['path'], 'reason' => $asset_result['error']);
-    }
-
-    $css_result = tome_discover_css_assets($asset_result['assets'], $url);
-    foreach ($css_result['assets'] as $asset) {
-      $assets[$asset['url']] = $asset;
-    }
-    foreach ($css_result['errors'] as $error) {
-      $asset_errors[] = array(
-        'path' => $page['path'],
-        'reason' => ($error['url'] !== '' ? $error['url'] . ': ' : '') . $error['reason'],
-      );
-    }
-
-    $relative_path = tome_output_path_from_page_url($url, $base_path);
-    if ($relative_path === FALSE) {
-      $failures[] = array('path' => $page['path'], 'reason' => 'URL path could not be mapped safely.');
-      continue;
-    }
-    $page_outputs[] = array(
-      'url' => $url,
-      'path' => $page['path'],
-      'relative_path' => $relative_path,
-      'html' => $response->data,
-      'label' => $page['label'],
-    );
-  }
-
-  if ($pager_limit_reached) {
-    $failures[] = array(
-      'path' => '',
-      'reason' => t('The pager discovery limit of @limit additional pages was reached; some pager pages may not have been generated.', array(
-        '@limit' => $pager_page_limit,
-      )),
-    );
-  }
-
-  // Retrieve local assets before rewriting any CSS so every stylesheet can
-  // refer to the complete set of successfully retrieved dependencies.
-  $asset_contents = array();
-  $asset_map = array();
-  foreach ($assets as $asset_url => $asset) {
-    if (empty($asset['local'])) {
-      continue;
-    }
-    $asset_path = tome_asset_output_path($asset_url);
-    if ($asset_path === FALSE) {
-      $asset_errors[] = array('path' => $asset_url, 'reason' => 'Asset URL could not be mapped safely.');
-      continue;
-    }
-    $response = backdrop_http_request($asset_url, array('timeout' => 30, 'max_redirects' => 3));
-    if (empty($response->code) || $response->code != 200 || !isset($response->data)) {
-      $reason = !empty($response->error) ? $response->error :
-        (!empty($response->status_message) ? $response->status_message : 'Asset request failed');
-      $asset_errors[] = array('path' => $asset_url, 'reason' => $reason);
-      continue;
-    }
-    $asset_contents[$asset_url] = $response->data;
-    $asset_map[$asset_url] = $asset_path;
-  }
-
-  $copied_assets = 0;
-  // Write non-CSS resources first. Stylesheets can then be rewritten against
-  // the actual set of resources that were successfully copied.
-  foreach ($asset_map as $asset_url => $asset_path) {
-    if ($assets[$asset_url]['type'] === 'stylesheet') {
-      continue;
-    }
-    $target = $directory . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $asset_path);
-    $target_directory = dirname($target);
-    if (!is_dir($target_directory) && !@mkdir($target_directory, 0755, TRUE) && !is_dir($target_directory)) {
-      $asset_errors[] = array('path' => $asset_url, 'reason' => 'Could not create the asset destination directory.');
-      unset($asset_map[$asset_url], $asset_contents[$asset_url]);
-      continue;
-    }
-    if (@file_put_contents($target, $asset_contents[$asset_url]) === FALSE) {
-      $asset_errors[] = array('path' => $asset_url, 'reason' => 'Could not write the copied asset.');
-      unset($asset_map[$asset_url], $asset_contents[$asset_url]);
-      continue;
-    }
-    $assets[$asset_url]['copied_to'] = $asset_path;
-    $copied_assets++;
-  }
-
-  foreach ($asset_map as $asset_url => $asset_path) {
-    if ($assets[$asset_url]['type'] !== 'stylesheet') {
-      continue;
-    }
-    $css = tome_rewrite_css_asset($asset_contents[$asset_url], $asset_url, $asset_path, $asset_map);
-    $target = $directory . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $asset_path);
-    $target_directory = dirname($target);
-    if (!is_dir($target_directory) && !@mkdir($target_directory, 0755, TRUE) && !is_dir($target_directory)) {
-      $asset_errors[] = array('path' => $asset_url, 'reason' => 'Could not create the stylesheet destination directory.');
-      unset($asset_map[$asset_url]);
-      continue;
-    }
-    if (@file_put_contents($target, $css) === FALSE) {
-      $asset_errors[] = array('path' => $asset_url, 'reason' => 'Could not write the copied stylesheet.');
-      unset($asset_map[$asset_url]);
-      continue;
-    }
-    $assets[$asset_url]['copied_to'] = $asset_path;
-    $copied_assets++;
-  }
-
-  $page_output_map = array();
-  foreach ($page_outputs as $page_output) {
-    $page_output_map[$page_output['url']] = $page_output['relative_path'];
-  }
-  foreach ($page_aliases as $alias_url => $original_url) {
-    if (isset($page_output_map[$original_url])) {
-      $page_output_map[$alias_url] = $page_output_map[$original_url];
-    }
-  }
-
-  foreach ($page_outputs as $page_output) {
-    $html = tome_rewrite_html_assets(
-      $page_output['html'],
-      $page_output['url'],
-      $page_output['relative_path'],
-      $asset_map
-    );
-    $html = tome_rewrite_html_pager_links(
-      $html,
-      $page_output['url'],
-      $page_output['relative_path'],
-      $page_output_map
-    );
-    $html = tome_remove_login_links($html, $page_output['url']);
-    $target = $directory . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $page_output['relative_path']);
-    $target_directory = dirname($target);
-    if (!is_dir($target_directory) && !@mkdir($target_directory, 0755, TRUE) && !is_dir($target_directory)) {
-      $failures[] = array('path' => $page_output['path'], 'reason' => 'Could not create the destination directory.');
-      continue;
-    }
-    if (@file_put_contents($target, $html) === FALSE) {
-      $failures[] = array('path' => $page_output['path'], 'reason' => 'Could not write the HTML file.');
-      continue;
-    }
-    $written++;
-    $generated[] = array('path' => $page_output['path'], 'label' => $page_output['label']);
-  }
-
+/**
+ * Returns an empty generation result.
+ *
+ * @param string $message
+ *   An error message.
+ *
+ * @return array
+ *   An empty generation result.
+ */
+function tome_batch_empty_result($message) {
   return array(
-    'success' => TRUE,
-    'directory' => $directory,
-    'written' => $written,
-    'generated' => $generated,
-    'skipped' => $skipped,
-    'failures' => $failures,
-    'assets' => array_values($assets),
-    'asset_errors' => $asset_errors,
-    'copied_assets' => $copied_assets,
-    'message' => '',
+    'success' => FALSE,
+    'directory' => '',
+    'written' => 0,
+    'generated' => array(),
+    'skipped' => array(),
+    'failures' => array(),
+    'assets' => array(),
+    'asset_errors' => array(),
+    'copied_assets' => 0,
+    'message' => $message,
   );
 }
 
 /**
- * Finds additional page URLs linked by Backdrop pager controls.
+ * Processes one unit of static-site generation for the Batch API.
  *
- * Only numeric page parameters on same-origin links inside pager markup are
- * considered. This avoids treating unrelated query strings as pagination.
+ * The operation advances through page discovery, CSS dependency discovery,
+ * asset retrieval, asset writing, and page writing. Rendered HTML and
+ * downloaded asset contents are kept in temporary files rather than in the
+ * serialized batch sandbox.
  *
- * @param string $html
- *   The rendered HTML response.
- * @param string $page_url
- *   The absolute URL of the rendered page.
- *
- * @return array
- *   Unique absolute URLs for additional pager pages.
+ * @param string $output_directory
+ *   The configured output directory.
+ * @param array $context
+ *   The Batch API context.
  */
+function tome_batch_process($output_directory, &$context) {
+  module_load_include('inc', 'tome', 'includes/tome.generator');
+  module_load_include('inc', 'tome', 'includes/tome.assets');
+
+  if (empty($context['sandbox']['state_file'])) {
+    $preprocess_css = config_get('system.core', 'preprocess_css');
+    $preprocess_js = config_get('system.core', 'preprocess_js');
+    if ($preprocess_css || $preprocess_js) {
+      $context['results']['tome_result'] = tome_batch_empty_result(
+        t('Disable CSS and JavaScript aggregation in Performance settings.')
+      );
+      $context['finished'] = 1;
+      return;
+    }
+
+    $directory = tome_prepare_output_directory($output_directory);
+    if ($directory === FALSE) {
+      $context['results']['tome_result'] = tome_batch_empty_result(
+        t('The output directory is invalid or is not writable.')
+      );
+      $context['finished'] = 1;
+      return;
+    }
+
+    $temporary_root = realpath(sys_get_temp_dir());
+    $document_root = !empty($_SERVER['DOCUMENT_ROOT']) ?
+      $_SERVER['DOCUMENT_ROOT'] : BACKDROP_ROOT;
+    $real_document_root = realpath($document_root);
+    if ($temporary_root === FALSE || $real_document_root === FALSE ||
+        !is_writable($temporary_root)) {
+      $context['results']['tome_result'] = tome_batch_empty_result(
+        t('The system temporary directory is unavailable or not writable.')
+      );
+      $context['finished'] = 1;
+      return;
+    }
+
+    // Keep working files outside both the generated output and web document
+    // root. The output directory may itself be served by a separate website.
+    $temporary_prefix = rtrim($real_document_root, DIRECTORY_SEPARATOR) .
+      DIRECTORY_SEPARATOR;
+    $compare_temporary_root = $temporary_root;
+    $compare_document_root = $real_document_root;
+    if (DIRECTORY_SEPARATOR === '\\') {
+      $compare_temporary_root = strtolower($compare_temporary_root);
+      $compare_document_root = strtolower($compare_document_root);
+      $temporary_prefix = strtolower($temporary_prefix);
+    }
+    if ($compare_temporary_root === $compare_document_root ||
+        strpos($compare_temporary_root . DIRECTORY_SEPARATOR, $temporary_prefix) === 0) {
+      $context['results']['tome_result'] = tome_batch_empty_result(
+        t('The system temporary directory must be outside the web document root.')
+      );
+      $context['finished'] = 1;
+      return;
+    }
+
+    $work_dir = $temporary_root . DIRECTORY_SEPARATOR . 'tome-work-' .
+      substr(hash('sha256', uniqid('', TRUE)), 0, 16);
+    if (!@mkdir($work_dir, 0700, TRUE) || !is_writable($work_dir)) {
+      $context['results']['tome_result'] = tome_batch_empty_result(
+        t('The temporary working directory could not be created.')
+      );
+      $context['finished'] = 1;
+      return;
+    }
+
+    $pages = array();
+    $front_url = url('<front>', array('absolute' => TRUE));
+    $pages[$front_url] = array(
+      'path' => parse_url($front_url, PHP_URL_PATH),
+      'label' => t('Front page'),
+    );
+
+    $query = new EntityFieldQuery();
+    $query->entityCondition('entity_type', 'node')
+      ->propertyCondition('status', 1)
+      ->propertyOrderBy('nid', 'ASC');
+    $query_result = $query->execute();
+    if (!empty($query_result['node'])) {
+      $node_ids = array_keys($query_result['node']);
+      $nodes = node_load_multiple($node_ids);
+      foreach ($nodes as $node) {
+        $node_url = url('node/' . $node->nid, array('absolute' => TRUE));
+        $pages[$node_url] = array(
+          'path' => parse_url($node_url, PHP_URL_PATH),
+          'label' => $node->title,
+        );
+      }
+
+      if (module_exists('taxonomy')) {
+        $term_ids = db_select('taxonomy_index', 'ti')
+          ->fields('ti', array('tid'))
+          ->condition('nid', $node_ids, 'IN')
+          ->distinct()
+          ->orderBy('tid')
+          ->execute()
+          ->fetchCol();
+
+        foreach ($term_ids as $term_id) {
+          $term = taxonomy_term_load($term_id);
+          if (!$term) {
+            continue;
+          }
+          $term_url = url('taxonomy/term/' . $term_id, array(
+            'absolute' => TRUE,
+          ));
+          $pages[$term_url] = array(
+            'path' => parse_url($term_url, PHP_URL_PATH),
+            'label' => t('Taxonomy term: @name', array('@name' => $term->name)),
+          );
+        }
+      }
+    }
+
+    $state = array(
+      'directory' => $directory,
+      'work_dir' => $work_dir,
+      'stage' => 'pages',
+      'pages' => $pages,
+      'page_queue' => array_keys($pages),
+      'page_index' => 0,
+      'processed_pages' => array(),
+      'page_outputs' => array(),
+      'page_aliases' => array(),
+      'pager_pages_discovered' => 0,
+      'pager_page_limit' => 500,
+      'pager_limit_reached' => FALSE,
+      'base_path' => base_path(),
+      'source_url' => $front_url,
+      'skipped' => array(),
+      'failures' => array(),
+      'assets' => array(),
+      'asset_errors' => array(),
+      'css_queue' => array(),
+      'css_processed' => array(),
+      'css_request_limit' => 500,
+      'asset_queue' => array(),
+      'asset_index' => 0,
+      'asset_map' => array(),
+      'asset_temp_files' => array(),
+      'write_asset_queue' => array(),
+      'write_asset_index' => 0,
+      'write_css_queue' => array(),
+      'write_css_index' => 0,
+      'write_page_index' => 0,
+      'generated' => array(),
+      'written' => 0,
+      'copied_assets' => 0,
+    );
+    $context['sandbox']['state_file'] = $work_dir . DIRECTORY_SEPARATOR .
+      'state.dat';
+    $context['sandbox']['work_dir'] = $work_dir;
+    $context['results']['tome_work_dir'] = $work_dir;
+    if (!tome_batch_save_state($context['sandbox']['state_file'], $state)) {
+      tome_batch_remove_directory($work_dir);
+      $context['results']['tome_result'] = tome_batch_empty_result(
+        t('The temporary generation state could not be saved.')
+      );
+      $context['finished'] = 1;
+      return;
+    }
+  }
+
+  $state_file = $context['sandbox']['state_file'];
+  $state = tome_batch_load_state($state_file);
+  if ($state === FALSE) {
+    $context['results']['tome_result'] = tome_batch_empty_result(
+      t('The generation working data could not be read.')
+    );
+    $context['results']['tome_work_dir'] = $context['sandbox']['work_dir'];
+    $context['finished'] = 1;
+    return;
+  }
+
+  // Process one page request per callback invocation. The Batch API will call
+  // this operation repeatedly until its time slice is exhausted.
+  if ($state['stage'] === 'pages') {
+    if ($state['page_index'] < count($state['page_queue'])) {
+      $url = $state['page_queue'][$state['page_index']];
+      $state['page_index']++;
+      if (!isset($state['processed_pages'][$url])) {
+        $state['processed_pages'][$url] = TRUE;
+        $page = $state['pages'][$url];
+        $response = backdrop_http_request($url, array(
+          'timeout' => 30,
+          'max_redirects' => 3,
+        ));
+        if (empty($response->code) || $response->code != 200 ||
+            !isset($response->data)) {
+          $status_code = !empty($response->code) ? (int) $response->code : 0;
+          $status_message = !empty($response->status_message) ?
+            $response->status_message : '';
+          if (in_array($status_code, array(401, 403, 404))) {
+            $reason = 'HTTP ' . $status_code;
+            if ($status_message !== '') {
+              $reason .= ': ' . $status_message;
+            }
+            if ($status_code == 404) {
+              $reason .= ' (not found or hidden from anonymous visitors)';
+            }
+            $state['skipped'][] = array(
+              'path' => $page['path'],
+              'reason' => $reason,
+            );
+          }
+          else {
+            $reason = !empty($response->error) ?
+              $response->error : $status_message;
+            if ($reason === '') {
+              $reason = $status_code ?
+                t('Unexpected HTTP status @code', array(
+                  '@code' => $status_code,
+                )) :
+                'HTTP request failed';
+            }
+            elseif ($status_code) {
+              $reason = 'HTTP ' . $status_code . ': ' . $reason;
+            }
+            $state['failures'][] = array(
+              'path' => $page['path'],
+              'reason' => $reason,
+            );
+          }
+        }
+        else {
+          $pager_urls = tome_discover_pager_urls($response->data, $url);
+          foreach ($pager_urls as $pager_url) {
+            if (tome_pager_page_number($url) === 0 &&
+                tome_pager_page_number($pager_url) > 0) {
+              $page_alias = tome_pager_base_url($pager_url);
+              if ($page_alias !== FALSE && $page_alias !== $url) {
+                $state['page_aliases'][$page_alias] = $url;
+              }
+            }
+            if (!isset($state['pages'][$pager_url])) {
+              if ($state['pager_pages_discovered'] >=
+                  $state['pager_page_limit']) {
+                $state['pager_limit_reached'] = TRUE;
+                continue;
+              }
+              $state['pages'][$pager_url] = array(
+                'path' => tome_page_report_path($pager_url),
+                'label' => t('View page @page', array(
+                  '@page' => tome_pager_page_number($pager_url) + 1,
+                )),
+              );
+              $state['page_queue'][] = $pager_url;
+              $state['pager_pages_discovered']++;
+            }
+          }
+
+          $asset_result = tome_discover_html_assets($response->data, $url);
+          foreach ($asset_result['assets'] as $asset) {
+            $state['assets'][$asset['url']] = $asset;
+          }
+          if ($asset_result['error'] !== '') {
+            $state['asset_errors'][] = array(
+              'path' => $page['path'],
+              'reason' => $asset_result['error'],
+            );
+          }
+
+          $relative_path = tome_output_path_from_page_url(
+            $url,
+            $state['base_path']
+          );
+          if ($relative_path === FALSE) {
+            $state['failures'][] = array(
+              'path' => $page['path'],
+              'reason' => 'URL path could not be mapped safely.',
+            );
+          }
+          else {
+            $html_file = $state['work_dir'] . DIRECTORY_SEPARATOR .
+              'page-' . md5($url) . '.html';
+            if (@file_put_contents($html_file, $response->data) === FALSE) {
+              $state['failures'][] = array(
+                'path' => $page['path'],
+                'reason' => 'Could not save temporary page data.',
+              );
+            }
+            else {
+              $state['page_outputs'][] = array(
+                'url' => $url,
+                'path' => $page['path'],
+                'relative_path' => $relative_path,
+                'html_file' => $html_file,
+                'label' => $page['label'],
+              );
+            }
+          }
+        }
+      }
+    }
+
+    if ($state['page_index'] >= count($state['page_queue'])) {
+      if ($state['pager_limit_reached']) {
+        $state['failures'][] = array(
+          'path' => '',
+          'reason' => t('Pager limit reached (@limit pages).', array(
+            '@limit' => $state['pager_page_limit'],
+          )),
+        );
+      }
+      foreach ($state['assets'] as $asset) {
+        if ($asset['type'] === 'stylesheet') {
+          $state['css_queue'][] = $asset['url'];
+        }
+      }
+      $state['stage'] = 'css';
+    }
+  }
+
+  // Discover CSS imports and url() resources one stylesheet at a time.
+  elseif ($state['stage'] === 'css') {
+    if (!isset($state['css_index'])) {
+      $state['css_index'] = 0;
+    }
+    if ($state['css_index'] < count($state['css_queue']) &&
+        count($state['css_processed']) < $state['css_request_limit']) {
+      $stylesheet_url = $state['css_queue'][$state['css_index']];
+      $state['css_index']++;
+      if (!isset($state['css_processed'][$stylesheet_url])) {
+        $state['css_processed'][$stylesheet_url] = TRUE;
+        if (tome_asset_is_local($stylesheet_url, $state['source_url'])) {
+          $response = backdrop_http_request($stylesheet_url, array(
+            'timeout' => 20,
+            'max_redirects' => 3,
+          ));
+          if (empty($response->code) || $response->code != 200 ||
+            !isset($response->data)) {
+            $reason = !empty($response->error) ? $response->error :
+              (!empty($response->status_message) ?
+                $response->status_message : 'CSS request failed');
+            $state['asset_errors'][] = array(
+              'path' => $stylesheet_url,
+              'reason' => $reason,
+            );
+          }
+          else {
+            foreach (tome_parse_css_references(
+              $response->data,
+              'stylesheet'
+            ) as $reference) {
+              $asset_url = tome_resolve_asset_url($reference, $stylesheet_url);
+              if ($asset_url !== FALSE) {
+                if (!isset($state['assets'][$asset_url])) {
+                  $state['assets'][$asset_url] = array(
+                    'url' => $asset_url,
+                    'type' => 'stylesheet',
+                    'local' => tome_asset_is_local($asset_url, $stylesheet_url),
+                  );
+                }
+                if (!isset($state['css_processed'][$asset_url])) {
+                  $state['css_queue'][] = $asset_url;
+                }
+              }
+            }
+            foreach (tome_parse_css_references(
+              $response->data,
+              'url'
+            ) as $reference) {
+              $asset_url = tome_resolve_asset_url($reference, $stylesheet_url);
+              if ($asset_url !== FALSE &&
+                  !isset($state['assets'][$asset_url])) {
+                $state['assets'][$asset_url] = array(
+                  'url' => $asset_url,
+                  'type' => tome_css_asset_type($asset_url),
+                  'local' => tome_asset_is_local($asset_url, $stylesheet_url),
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if ($state['css_index'] >= count($state['css_queue']) ||
+        count($state['css_processed']) >= $state['css_request_limit']) {
+      if ($state['css_index'] < count($state['css_queue'])) {
+        $state['asset_errors'][] = array(
+          'path' => '',
+          'reason' => t('CSS stylesheet limit reached (@limit).', array(
+            '@limit' => $state['css_request_limit'],
+          )),
+        );
+      }
+      $state['asset_queue'] = array_keys($state['assets']);
+      $state['stage'] = 'fetch_assets';
+    }
+  }
+
+  // Retrieve local assets to temporary files. The complete asset map is
+  // assembled before any CSS is rewritten.
+  elseif ($state['stage'] === 'fetch_assets') {
+    if ($state['asset_index'] < count($state['asset_queue'])) {
+      $asset_url = $state['asset_queue'][$state['asset_index']];
+      $state['asset_index']++;
+      $asset = $state['assets'][$asset_url];
+      if (!empty($asset['local'])) {
+        $asset_path = tome_asset_output_path($asset_url);
+        if ($asset_path === FALSE) {
+          $state['asset_errors'][] = array(
+            'path' => $asset_url,
+            'reason' => 'Asset URL could not be mapped safely.',
+          );
+        }
+        else {
+          $response = backdrop_http_request($asset_url, array(
+            'timeout' => 30,
+            'max_redirects' => 3,
+          ));
+          if (empty($response->code) || $response->code != 200 ||
+            !isset($response->data)) {
+            $reason = !empty($response->error) ? $response->error :
+              (!empty($response->status_message) ?
+                $response->status_message : 'Asset request failed');
+            $state['asset_errors'][] = array(
+              'path' => $asset_url,
+              'reason' => $reason,
+            );
+          }
+          else {
+            $temp_file = $state['work_dir'] . DIRECTORY_SEPARATOR .
+              'asset-' . md5($asset_url) . '.dat';
+            if (@file_put_contents($temp_file, $response->data) === FALSE) {
+              $state['asset_errors'][] = array(
+                'path' => $asset_url,
+                'reason' => 'Could not save temporary asset data.',
+              );
+            }
+            else {
+              $state['asset_map'][$asset_url] = $asset_path;
+              $state['asset_temp_files'][$asset_url] = $temp_file;
+            }
+          }
+        }
+      }
+    }
+    if ($state['asset_index'] >= count($state['asset_queue'])) {
+      foreach ($state['asset_map'] as $asset_url => $asset_path) {
+        if ($state['assets'][$asset_url]['type'] !== 'stylesheet') {
+          $state['write_asset_queue'][] = $asset_url;
+        }
+        else {
+          $state['write_css_queue'][] = $asset_url;
+        }
+      }
+      $state['stage'] = 'write_assets';
+    }
+  }
+
+  // Write non-stylesheet assets first.
+  elseif ($state['stage'] === 'write_assets') {
+    if ($state['write_asset_index'] < count($state['write_asset_queue'])) {
+      $asset_url = $state['write_asset_queue'][$state['write_asset_index']];
+      $state['write_asset_index']++;
+      $asset_path = $state['asset_map'][$asset_url];
+      $source = $state['asset_temp_files'][$asset_url];
+      $target = $state['directory'] . DIRECTORY_SEPARATOR .
+        str_replace('/', DIRECTORY_SEPARATOR, $asset_path);
+      $target_directory = dirname($target);
+      if (!is_dir($target_directory) &&
+          !@mkdir($target_directory, 0755, TRUE) &&
+          !is_dir($target_directory)) {
+        $state['asset_errors'][] = array(
+          'path' => $asset_url,
+          'reason' => 'Could not create the asset destination directory.',
+        );
+        unset($state['asset_map'][$asset_url]);
+      }
+      elseif (@copy($source, $target) === FALSE) {
+        $state['asset_errors'][] = array(
+          'path' => $asset_url,
+          'reason' => 'Could not write the copied asset.',
+        );
+        unset($state['asset_map'][$asset_url]);
+      }
+      else {
+        $state['assets'][$asset_url]['copied_to'] = $asset_path;
+        $state['copied_assets']++;
+      }
+    }
+    if ($state['write_asset_index'] >= count($state['write_asset_queue'])) {
+      $state['stage'] = 'write_css';
+    }
+  }
+
+  // Rewrite stylesheets after all successfully retrieved dependencies
+  // are known.
+  elseif ($state['stage'] === 'write_css') {
+    if ($state['write_css_index'] < count($state['write_css_queue'])) {
+      $asset_url = $state['write_css_queue'][$state['write_css_index']];
+      $state['write_css_index']++;
+      if (isset($state['asset_map'][$asset_url])) {
+        $asset_path = $state['asset_map'][$asset_url];
+        $css = @file_get_contents($state['asset_temp_files'][$asset_url]);
+        if ($css === FALSE) {
+          $state['asset_errors'][] = array(
+            'path' => $asset_url,
+            'reason' => 'Could not read temporary stylesheet data.',
+          );
+          unset($state['asset_map'][$asset_url]);
+        }
+        else {
+          $css = tome_rewrite_css_asset(
+            $css,
+            $asset_url,
+            $asset_path,
+            $state['asset_map']
+          );
+          $target = $state['directory'] . DIRECTORY_SEPARATOR .
+        str_replace('/', DIRECTORY_SEPARATOR, $asset_path);
+          $target_directory = dirname($target);
+          if (!is_dir($target_directory) &&
+          !@mkdir($target_directory, 0755, TRUE) &&
+          !is_dir($target_directory)) {
+            $state['asset_errors'][] = array(
+              'path' => $asset_url,
+              'reason' => 'Could not create the stylesheet directory.',
+            );
+            unset($state['asset_map'][$asset_url]);
+          }
+          elseif (@file_put_contents($target, $css) === FALSE) {
+            $state['asset_errors'][] = array(
+              'path' => $asset_url,
+              'reason' => 'Could not write the copied stylesheet.',
+            );
+            unset($state['asset_map'][$asset_url]);
+          }
+          else {
+            $state['assets'][$asset_url]['copied_to'] = $asset_path;
+            $state['copied_assets']++;
+          }
+        }
+      }
+    }
+    if ($state['write_css_index'] >= count($state['write_css_queue'])) {
+      $state['page_output_map'] = array();
+      foreach ($state['page_outputs'] as $page_output) {
+        $state['page_output_map'][$page_output['url']] =
+          $page_output['relative_path'];
+      }
+      foreach ($state['page_aliases'] as $alias_url => $original_url) {
+        if (isset($state['page_output_map'][$original_url])) {
+          $state['page_output_map'][$alias_url] =
+            $state['page_output_map'][$original_url];
+        }
+      }
+      $state['stage'] = 'write_pages';
+    }
+  }
+
+  // Rewrite and write one generated page at a time.
+  elseif ($state['stage'] === 'write_pages') {
+    if ($state['write_page_index'] < count($state['page_outputs'])) {
+      $page_output = $state['page_outputs'][$state['write_page_index']];
+      $state['write_page_index']++;
+      $html = @file_get_contents($page_output['html_file']);
+      if ($html === FALSE) {
+        $state['failures'][] = array(
+          'path' => $page_output['path'],
+          'reason' => 'Could not read temporary page data.',
+        );
+      }
+      else {
+        $html = tome_rewrite_html_assets(
+          $html,
+          $page_output['url'],
+          $page_output['relative_path'],
+          $state['asset_map']
+        );
+        $html = tome_rewrite_html_pager_links(
+          $html,
+          $page_output['url'],
+          $page_output['relative_path'],
+          $state['page_output_map']
+        );
+        $html = tome_remove_login_links($html, $page_output['url']);
+        $target = $state['directory'] . DIRECTORY_SEPARATOR .
+          str_replace('/', DIRECTORY_SEPARATOR, $page_output['relative_path']);
+        $target_directory = dirname($target);
+        if (!is_dir($target_directory) &&
+          !@mkdir($target_directory, 0755, TRUE) &&
+          !is_dir($target_directory)) {
+          $state['failures'][] = array(
+            'path' => $page_output['path'],
+            'reason' => 'Could not create the destination directory.',
+          );
+        }
+        elseif (@file_put_contents($target, $html) === FALSE) {
+          $state['failures'][] = array(
+            'path' => $page_output['path'],
+            'reason' => 'Could not write the HTML file.',
+          );
+        }
+        else {
+          $state['written']++;
+          $state['generated'][] = array(
+            'path' => $page_output['path'],
+            'label' => $page_output['label'],
+          );
+        }
+      }
+    }
+    if ($state['write_page_index'] >= count($state['page_outputs'])) {
+      $state['stage'] = 'complete';
+    }
+  }
+
+  if ($state['stage'] === 'complete') {
+    $context['results']['tome_result'] = array(
+      'success' => TRUE,
+      'directory' => $state['directory'],
+      'written' => $state['written'],
+      'generated' => $state['generated'],
+      'skipped' => $state['skipped'],
+      'failures' => $state['failures'],
+      'assets' => array_values($state['assets']),
+      'asset_errors' => $state['asset_errors'],
+      'copied_assets' => $state['copied_assets'],
+      'message' => '',
+    );
+    $context['results']['tome_work_dir'] = $state['work_dir'];
+    $context['message'] = t('Static-site generation is complete.');
+    $context['finished'] = 1;
+  }
+  else {
+    $stage_messages = array(
+      'pages' => t('Requesting and discovering pages'),
+      'css' => t('Discovering stylesheet dependencies'),
+      'fetch_assets' => t('Retrieving local assets'),
+      'write_assets' => t('Writing local assets'),
+      'write_css' => t('Rewriting stylesheets'),
+      'write_pages' => t('Writing generated pages'),
+    );
+    $context['message'] = $stage_messages[$state['stage']];
+    $progress = tome_batch_stage_progress($state);
+    if (isset($state['reported_progress'])) {
+      $progress = max($progress, $state['reported_progress']);
+    }
+    $state['reported_progress'] = $progress;
+    $context['finished'] = $progress;
+  }
+
+  if ($state['stage'] !== 'complete' &&
+      !tome_batch_save_state($state_file, $state)) {
+    $context['results']['tome_result'] = tome_batch_empty_result(
+      t('The temporary generation state could not be saved.')
+    );
+    $context['finished'] = 1;
+  }
+}
+
+/**
+ * Calculates an approximate overall completion value for the batch operation.
+ *
+ * @param array $state
+ *   The current generation state.
+ *
+ * @return float
+ *   A value between 0 and 1.
+ */
+function tome_batch_stage_progress($state) {
+  $ranges = array(
+    'pages' => array(0, 0.30),
+    'css' => array(0.30, 0.45),
+    'fetch_assets' => array(0.45, 0.70),
+    'write_assets' => array(0.70, 0.78),
+    'write_css' => array(0.78, 0.86),
+    'write_pages' => array(0.86, 0.99),
+  );
+  $stage = $state['stage'];
+  $range = $ranges[$stage];
+  switch ($stage) {
+    case 'pages':
+      $current = $state['page_index'];
+      $total = max(1, count($state['page_queue']));
+      break;
+
+    case 'css':
+      $current = isset($state['css_index']) ? $state['css_index'] : 0;
+      $total = max(1, count($state['css_queue']));
+      break;
+
+    case 'fetch_assets':
+      $current = $state['asset_index'];
+      $total = max(1, count($state['asset_queue']));
+      break;
+
+    case 'write_assets':
+      $current = $state['write_asset_index'];
+      $total = max(1, count($state['write_asset_queue']));
+      break;
+
+    case 'write_css':
+      $current = $state['write_css_index'];
+      $total = max(1, count($state['write_css_queue']));
+      break;
+
+    default:
+      $current = $state['write_page_index'];
+      $total = max(1, count($state['page_outputs']));
+      break;
+  }
+  return $range[0] + (($range[1] - $range[0]) * min(1, $current / $total));
+}
+
+/**
+ * Saves batch state to its temporary state file.
+ *
+ * @param string $state_file
+ *   The path to the state file.
+ * @param array $state
+ *   The state data to save.
+ *
+ * @return bool
+ *   TRUE if the state was saved successfully.
+ */
+function tome_batch_save_state($state_file, $state) {
+  $data = serialize($state);
+  return @file_put_contents($state_file, $data, LOCK_EX) === strlen($data);
+}
+
+/**
+ * Loads batch state from its temporary state file.
+ *
+ * @param string $state_file
+ *   The path to the state file.
+ *
+ * @return array|false
+ *   The saved state, or FALSE if it could not be read.
+ */
+function tome_batch_load_state($state_file) {
+  if (!is_file($state_file) || !is_readable($state_file)) {
+    return FALSE;
+  }
+  $data = @file_get_contents($state_file);
+  if ($data === FALSE) {
+    return FALSE;
+  }
+  $state = @unserialize($data);
+  return is_array($state) ? $state : FALSE;
+}
+
+/**
+ * Removes a temporary working directory and its contents.
+ *
+ * @param string $directory
+ *   The directory to remove.
+ */
+function tome_batch_remove_directory($directory) {
+  if (!is_dir($directory)) {
+    return;
+  }
+  $items = scandir($directory);
+  foreach ($items as $item) {
+    if ($item === '.' || $item === '..') {
+      continue;
+    }
+    $path = $directory . DIRECTORY_SEPARATOR . $item;
+    if (is_dir($path) && !is_link($path)) {
+      tome_batch_remove_directory($path);
+    }
+    else {
+      @unlink($path);
+    }
+  }
+  @rmdir($directory);
+}
+
+/**
+ * Handles completion of Tome's static-site generation batch.
+ *
+ * @param bool $success
+ *   Whether the Batch API completed without a fatal error.
+ * @param array $results
+ *   Results collected by the batch operation.
+ * @param array $operations
+ *   Remaining operations in the batch.
+ */
+function tome_batch_finished($success, $results, $operations) {
+  $result = !empty($results['tome_result_file']) ?
+    tome_batch_load_state($results['tome_result_file']) :
+    (!empty($results['tome_result']) ? $results['tome_result'] : FALSE);
+  if (!is_array($result)) {
+    $message = !empty($results['tome_error']) ? $results['tome_error'] :
+      t('The batch process did not return a generation report.');
+    $result = tome_batch_empty_result($message);
+  }
+
+  if (!empty($results['tome_work_dir'])) {
+    tome_batch_remove_directory($results['tome_work_dir']);
+  }
+
+  if (!$success) {
+    $result['success'] = FALSE;
+    if ($result['message'] === '') {
+      $result['message'] = t(
+        'The batch process encountered an unrecoverable error.'
+      );
+    }
+  }
+
+  // The Batch API restores the form state after this callback. Save the report
+  // there so the administration form can display it after the redirect.
+  $batch = &batch_get();
+  if (!empty($batch['form_state'])) {
+    $batch['form_state']['storage']['tome_result'] = $result;
+    $batch['form_state']['rebuild'] = TRUE;
+  }
+  $_SESSION['tome_generation_result'] = $result;
+
+  if ($result['success']) {
+    $message = t('Tome finished generating the site.') . ' ' .
+      t('@generated pages generated, @skipped skipped, and @failed failed.',
+        array(
+        '@generated' => count($result['generated']),
+        '@skipped' => count($result['skipped']),
+        '@failed' => count($result['failures']),
+      )) . ' ' . t('@assets assets copied.', array(
+        '@assets' => !empty($result['copied_assets']) ?
+          $result['copied_assets'] : 0,
+      )) . ' ' . t('See the report below for details.');
+    $message_type = empty($result['failures']) &&
+      empty($result['asset_errors']) ? 'status' : 'warning';
+    backdrop_set_message($message, $message_type);
+    foreach ($result['failures'] as $failure) {
+      watchdog('tome', 'Could not generate @path: @reason', array(
+        '@path' => $failure['path'],
+        '@reason' => $failure['reason'],
+      ), WATCHDOG_WARNING);
+    }
+  }
+  else {
+    backdrop_set_message(
+      t('Tome could not generate the site: @message', array(
+        '@message' => $result['message'],
+      )),
+      'error'
+    );
+  }
+}
+
 function tome_discover_pager_urls($html, $page_url) {
   if (!class_exists('DOMDocument')) {
     return array();
