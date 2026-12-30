@@ -185,8 +185,46 @@ function tome_discover_html_assets($html, $page_url) {
     }
   }
 
+  // Backdrop's Icon API exposes icon paths through Backdrop.settings.icons.
+  foreach (tome_backdrop_icon_urls($html) as $reference) {
+    $asset_url = tome_resolve_asset_url($reference, $resolution_url);
+    if ($asset_url !== FALSE) {
+      $assets[$asset_url] = array(
+        'url' => $asset_url,
+        'type' => 'image',
+        'local' => tome_asset_is_local($asset_url, $page_url),
+      );
+    }
+  }
+
   $result['assets'] = array_values($assets);
   return $result;
+}
+
+/**
+ * Extracts icon URLs from Backdrop.settings.icons in rendered HTML.
+ *
+ * @param string $html
+ *   The rendered HTML response.
+ *
+ * @return array
+ *   Icon URL references.
+ */
+function tome_backdrop_icon_urls($html) {
+  $references = array();
+  if (preg_match_all('/"icons"\s*:\s*(\{[^}]*\})/s', $html, $matches)) {
+    foreach ($matches[1] as $icons_json) {
+      $icons = json_decode($icons_json, TRUE);
+      if (is_array($icons)) {
+        foreach ($icons as $reference) {
+          if (is_string($reference) && $reference !== '') {
+            $references[] = $reference;
+          }
+        }
+      }
+    }
+  }
+  return array_values(array_unique($references));
 }
 
 /**
