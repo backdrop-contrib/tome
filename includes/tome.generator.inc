@@ -1473,8 +1473,32 @@ function tome_rewrite_html_assets($html, $page_url, $output_path, $asset_map) {
   foreach ($xpath->query('//style') as $style_node) {
     $style_node->nodeValue = tome_rewrite_css_asset($style_node->textContent, $resolution_url, $output_path, $asset_map);
   }
-  $output = $document->saveHTML();
-  $output = preg_replace('/^<\\?xml[^>]*>\\s*/', '', $output);
+  // Rewrite icon paths in Backdrop.settings so Icon API CSS variables point
+  // to the copied files in the generated site.
+  $html = $document->saveHTML();
+  $html = preg_replace_callback('/("icons"\s*:\s*)(\{[^}]*\})/s',
+    function ($match) use ($resolution_url, $output_path, $asset_map) {
+      $icons = preg_replace_callback('/("(?:\\\\.|[^"\\\\])*"\s*:\s*)("(?:\\\\.|[^"\\\\])*")/',
+        function ($icon_match) use ($resolution_url, $output_path, $asset_map) {
+          $reference = json_decode($icon_match[2]);
+          if (!is_string($reference)) {
+            return $icon_match[0];
+          }
+          $resolved = tome_resolve_asset_url($reference, $resolution_url);
+          if ($resolved === FALSE || !isset($asset_map[$resolved])) {
+            return $icon_match[0];
+          }
+          $icon_path = '/' . $asset_map[$resolved];
+          return $icon_match[1] . json_encode($icon_path);
+        },
+        $match[2]
+      );
+      return $match[1] . $icons;
+    },
+    $html
+  );
+  $output = $html;
+  $output = preg_replace('/^<\?xml[^>]*>\s*/', '', $output);
   return $output;
 }
 
